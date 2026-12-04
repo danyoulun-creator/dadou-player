@@ -21,9 +21,9 @@ import com.zyfzsi.ninebotdash.renderer.*
 // tier: community
 // order: 1090
 // name: 宝马自检
-// shortTag: 开机自检 · 圆弧表
-// subtitle: 宝马风圆弧仪表 · 开机自检扫表 · 模式/功率/音乐多页
-// description: 宝马风格深色座舱：左侧大圆弧时速表配蓝白圆标，投屏开始时完整播放一遍开机自检动画（圆标淡入、光弧扫表、故障灯全亮后逐个熄灭、READY 亮起、数据依次浮现）；模式徽标由真实功率等级/氮气/车速推导并带换色过渡，高功率自动切功率页，驻车静止自动切音乐演示页，导航时自动让位。
+// shortTag: 开机自检 · 半圆表
+// subtitle: 宝马风半圆仪表 · 开机自检扫表 · 模式/功率/P档多页
+// description: 宝马风深色座舱（手绘定稿布局）：0-120 半圆表、功率框、表下音乐格（真实曲目 + LRCLIB 校验歌词）、底部带（三色杠/里程/胎压/电量/续航）；开机自检、隧道背景随速与模式变色、功率页、驻车 P 档页（矢量电摩 + 粒子）。
 // author: @danyoulun-creator
 // authorUrl: https://github.com/danyoulun-creator
 // appearance: dark
@@ -39,11 +39,24 @@ import com.zyfzsi.ninebotdash.renderer.*
 // MARK: - Community Theme: BMW Check 宝马自检 (pure vector, Spec v3.2 reactive source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
 //
-// Boot self-check: the theme anchors its timeline to the first frame after a
-// ReactiveThemeState snap (stream start / theme switch / >2 s gap), then plays
-// the ~2.3 s power-on self-test once: roundel fade-in -> fly to corner badge ->
-// gauge sweep to full scale and back -> telltale band lights up and extinguishes
-// one by one -> green READY -> data column staggers in -> live main page.
+// Layout (848x480 design space, fixed by the owner's hand-drawn sketch):
+// left power box, centre 0-120 semicircle speed gauge, a music strip
+// directly under the gauge (real phone track title + LRCLIB-verified
+// synced lyric line), and a bottom info band (M tricolour stripes +
+// M5100, trip, tyre-pressure box, battery, range). There is NO top
+// status bar: the owner removed the whole clock / signal / bluetooth /
+// READY / headlight / TCS / ABS / temperature row in round 7 — it was
+// the main source of crowding and overlap. The top-right zone stays
+// pure black for the native floating card.
+//
+// Data honesty: power, speed, trip, tyres, battery and range are real
+// telemetry. There is no odometer field in the API, so the last
+// bottom-band cell shows real RANGE, never a fake total mileage.
+//
+// Boot self-check (~2.2 s, anchored on the renderer snap): the three M
+// stripes assemble at the gauge centre, fly down to the bottom-band logo
+// slot, the semicircle sweeps 0 -> 120 -> 0, then power box, music
+// strip and bottom band stagger in.
 //
 // Mode badge (P / C / A / F / X1 / X2) is DERIVED from real signals only:
 // TelemetrySnapshot exposes no gear or riding-mode field, so the letter is
@@ -51,9 +64,12 @@ import com.zyfzsi.ninebotdash.renderer.*
 // state and the vehicle speed. GPS-only sessions can only reach P / A.
 //
 // Pages are state-driven (the theme API has no key/gesture events):
-// main (default) -> power page while load output is high -> music demo page
-// after 6 s parked. The music page is a visual demo: the API exposes no media
-// session data, and the page labels its placeholder content as such.
+// main (default) -> power page while load output is high -> P page after
+// 6 s parked (riding again returns to main immediately). The P page shows
+// a vector-traced scooter silhouette over calm horizontal particles plus
+// the phone's real media session (`s.media`, filled on Android from
+// MediaSessionManager once the user grants notification access); when no
+// session is available it falls back to a clearly labelled placeholder.
 
 // MARK: - Cross-frame state (boot anchor, mode & page machines)
 
@@ -66,6 +82,11 @@ class BmwCheckState {
     var prevPage: Int = 0
     var pageChangeStamp: Double = 0.0
     var parkedSince: Double = -1.0
+    var bgSpeedFrac: Double = 0.0
+    var bgPhase: Double = 0.0
+    var bgLastStamp: Double = -1.0
+    var bgModeTint: DashColor = DashColor(r = 62.0, g = 74.0, b = 92.0, a = 1.0)
+    var bgTintStamp: Double = -1.0
 
 }
 
@@ -79,8 +100,11 @@ private fun makeBmwPalette(): DashThemePalette {
 
 private val BMW_BLUE = DashColor(r = 38.0, g = 105.0, b = 185.0, a = 1.0)
 private val BMW_LBLUE = DashColor(r = 90.0, g = 175.0, b = 255.0, a = 1.0)
-private val BMW_MID_BLUE = DashColor(r = 40.0, g = 88.0, b = 186.0, a = 1.0)
-private val BMW_STRIPE_SKY = DashColor(r = 86.0, g = 172.0, b = 228.0, a = 1.0)
+private val BMW_DEEP = DashColor(r = 0.0, g = 102.0, b = 204.0, a = 1.0)
+private val BMW_STRIPE_SKY = DashColor(r = 81.0, g = 167.0, b = 213.0, a = 1.0)
+private val BMW_STRIPE_NAVY = DashColor(r = 28.0, g = 52.0, b = 120.0, a = 1.0)
+private val BMW_STRIPE_RED = DashColor(r = 224.0, g = 40.0, b = 48.0, a = 1.0)
+private val BMW_GOLD = DashColor(r = 255.0, g = 205.0, b = 90.0, a = 1.0)
 
 // MARK: - Mode machine (derived from real telemetry only)
 
@@ -174,334 +198,541 @@ private fun bmwModeColor(code: Int): DashColor {
 
 // MARK: - Small vector helpers
 
-private fun drawBmwRoundel(canvas: DashCanvas, m: DashScaleMetrics, cx: Double, cy: Double, r: Double, alpha: Double) {
-    if (alpha <= 0.01 || r < 2.0) {
-        return
-    }
-    canvas.fillCircle(cx = cx, cy = cy, radius = r, color = rgba(14.0, 16.0, 22.0, alpha))
-    val ri = r * 0.70
-    val blue = DashColor(r = BMW_BLUE.r, g = BMW_BLUE.g, b = BMW_BLUE.b, a = alpha)
-    val white = DashColor(r = 225.0, g = 232.0, b = 240.0, a = alpha)
-    // Quartered disc via clipRect quadrants (exact circles, no bitmap).
-    canvas.save()
-    canvas.clipRect(rect = DashRect(x = cx - ri, y = cy - ri, width = ri, height = ri))
-    canvas.fillCircle(cx = cx, cy = cy, radius = ri, color = blue)
-    canvas.restore()
-    canvas.save()
-    canvas.clipRect(rect = DashRect(x = cx, y = cy - ri, width = ri, height = ri))
-    canvas.fillCircle(cx = cx, cy = cy, radius = ri, color = white)
-    canvas.restore()
-    canvas.save()
-    canvas.clipRect(rect = DashRect(x = cx - ri, y = cy, width = ri, height = ri))
-    canvas.fillCircle(cx = cx, cy = cy, radius = ri, color = white)
-    canvas.restore()
-    canvas.save()
-    canvas.clipRect(rect = DashRect(x = cx, y = cy, width = ri, height = ri))
-    canvas.fillCircle(cx = cx, cy = cy, radius = ri, color = blue)
-    canvas.restore()
-    canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = 0.0, endDeg = 360.0, color = rgba(130.0, 140.0, 155.0, alpha), lineWidth = mLine(m, 2.0), cap = DashLineCap.BUTT)
-    canvas.drawArc(cx = cx, cy = cy, radius = ri, startDeg = 0.0, endDeg = 360.0, color = rgba(10.0, 12.0, 16.0, alpha), lineWidth = mLine(m, 2.0), cap = DashLineCap.BUTT)
-}
-
-private fun drawBmwChip(canvas: DashCanvas, m: DashScaleMetrics, cx: Double, cy: Double, w: Double, label: String, color: DashColor, alpha: Double) {
+// M tricolour stripes logo (///M): three slanted bars in sky blue / navy /
+// red. p0/p1/p2 are per-bar assembly progress (boot intro): each bar
+// slides in from the left while fading in; settled state passes all 1.
+private fun drawBmwMStripes(canvas: DashCanvas, m: DashScaleMetrics, cx: Double, cy: Double, w: Double, h: Double, alpha: Double, p0: Double, p1: Double, p2: Double) {
     if (alpha <= 0.01) {
         return
     }
-    val h = mHy(m, 34.0)
-    val path = DashPath()
-    path.addRoundedRect(DashRect(x = cx - w * 0.5, y = cy - h * 0.5, width = w, height = h), mPx(m, 7.0))
-    canvas.fillPath(path = path, color = withAlpha(color, alpha * 0.22))
-    canvas.drawText( text = label, x = cx, y = cy, size = mSp(m, 14.0), weight = DashFontWeight.BOLD, color = withAlpha(color, alpha), align = DashTextAlign.CENTER )
-}
-
-private fun drawBmwTurnChip(canvas: DashCanvas, m: DashScaleMetrics, cx: Double, cy: Double, dirSign: Double, color: DashColor, alpha: Double) {
-    if (alpha <= 0.01) {
-        return
-    }
-    val w = mWx(m, 46.0)
-    val h = mHy(m, 34.0)
-    val path = DashPath()
-    path.addRoundedRect(DashRect(x = cx - w * 0.5, y = cy - h * 0.5, width = w, height = h), mPx(m, 7.0))
-    canvas.fillPath(path = path, color = withAlpha(color, alpha * 0.22))
-    val s = mPx(m, 8.0)
-    val tri = DashPath()
-    tri.moveTo(cx + dirSign * s, cy)
-    tri.lineTo(cx - dirSign * s, cy - s)
-    tri.lineTo(cx - dirSign * s, cy + s)
-    tri.close()
-    canvas.fillPath(path = tri, color = withAlpha(color, alpha))
-}
-
-// MARK: - Gauge (150deg -> 390deg, 240deg sweep, screen-polar convention)
-
-private fun drawBmwGauge(canvas: DashCanvas, m: DashScaleMetrics, pal: DashThemePalette, cx: Double, cy: Double, r: Double, frac: Double, numberText: String, gaugeMax: Double, alpha: Double, arcColor: DashColor) {
-    if (alpha <= 0.01) {
-        return
-    }
-    val startDeg = 150.0
-    val sweepDeg = 240.0
-    val lw = mLine(m, 10.0)
-    canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = startDeg, endDeg = startDeg + sweepDeg, color = withAlpha(pal.trackFill, alpha), lineWidth = lw, cap = DashLineCap.BUTT)
-    canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = startDeg + sweepDeg * 0.8, endDeg = startDeg + sweepDeg, color = withAlpha(pal.accentDanger, alpha * 0.55), lineWidth = lw, cap = DashLineCap.BUTT)
-    // Ticks every 10 units, majors every 20 with labels.
-    var v = 0.0
-    while (v <= gaugeMax + 0.001) {
-        val fr = v / gaugeMax
-        val th = (startDeg + sweepDeg * fr) * DASH_PI / 180.0
-        val isMajor = dRem(v, 20.0) < 0.001
-        val inner = if (isMajor) r - mPx(m, 18.0) else r - mPx(m, 13.0)
-        val tickColor = if (v >= gaugeMax * 0.8) pal.accentDanger else pal.textPrimary
-        canvas.drawLine( x1 = cx + inner * dCos(th), y1 = cy + inner * dSin(th), x2 = cx + r * dCos(th), y2 = cy + r * dSin(th), color = withAlpha(tickColor, alpha * (if (isMajor) 0.95 else 0.55)), width = mLine(m,if (isMajor) 3.0 else 2.0), cap = DashLineCap.BUTT )
-        if (isMajor) {
-            val lx = cx + (r - mPx(m, 42.0)) * dCos(th)
-            val ly = cy + (r - mPx(m, 42.0)) * dSin(th)
-            canvas.drawText( text = fmt0(v), x = lx, y = ly, size = mSp(m, 16.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textMuted, alpha), align = DashTextAlign.CENTER, monoDigits = true )
+    val cols: List<DashColor> = listOf(BMW_STRIPE_SKY, BMW_STRIPE_NAVY, BMW_STRIPE_RED)
+    val progs: List<Double> = listOf(p0, p1, p2)
+    val gap = w * 0.08
+    val bw = (w - 2.0 * gap) / 3.0
+    val slant = h * 0.26
+    val x0 = cx - w * 0.5
+    var i = 0
+    while (i < 3) {
+        val p = dClamp(progs[i], 0.0, 1.0)
+        if (p > 0.01) {
+            val bx = x0 + toDouble(i) * (bw + gap) - (1.0 - smoothstep(p)) * mWx(m, 46.0)
+            val poly = DashPath()
+            poly.moveTo(bx, cy + h * 0.5)
+            poly.lineTo(bx + slant, cy - h * 0.5)
+            poly.lineTo(bx + slant + bw, cy - h * 0.5)
+            poly.lineTo(bx + bw, cy + h * 0.5)
+            poly.close()
+            canvas.fillPath(path = poly, color = withAlpha(cols[i], alpha * smoothstep(p)))
         }
-        v += 10.0
+        i += 1
     }
-    val f = dClamp(frac, 0.0, 1.0)
-    if (f > 0.002) {
-        val endDeg = startDeg + sweepDeg * f
-        canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = startDeg, endDeg = endDeg, color = withAlpha(arcColor, alpha * 0.30), lineWidth = mLine(m, 20.0), cap = DashLineCap.BUTT)
-        canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = startDeg, endDeg = endDeg, color = withAlpha(arcColor, alpha), lineWidth = lw, cap = DashLineCap.BUTT)
-        val th = endDeg * DASH_PI / 180.0
-        canvas.fillCircle(cx = cx + r * dCos(th), cy = cy + r * dSin(th), radius = mPx(m, 8.0), color = withAlpha(pal.textPrimary, alpha))
-    }
-    val numSize = dMin(mSp(m, 112.0), r * 0.68)
-    canvas.drawText( text = numberText, x = cx, y = cy - r * 0.14, size = numSize, weight = DashFontWeight.HEAVY, color = withAlpha(pal.textPrimary, alpha), align = DashTextAlign.CENTER, monoDigits = true )
-    canvas.drawText( text = "km/h", x = cx, y = cy + r * 0.26, size = mSp(m, 21.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha), align = DashTextAlign.CENTER )
 }
 
-// MARK: - Main page (boot self-check + settled live cluster)
+// Battery icon with level fill (design-space rect + terminal nub). Colour
+// follows the shared low-charge logic at the call site.
+private fun drawBmwBatteryIcon(canvas: DashCanvas, m: DashScaleMetrics, x: Double, y: Double, w: Double, h: Double, frac: Double, color: DashColor, alpha: Double) {
+    if (alpha <= 0.01) {
+        return
+    }
+    val body = DashPath()
+    body.addRoundedRect(DashRect(x = x, y = y, width = w, height = h), mPx(m, 3.0))
+    canvas.strokePath(path = body, color = withAlpha(DashColor(r = 200.0, g = 210.0, b = 220.0, a = 1.0), alpha), lineWidth = mLine(m, 2.0), cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+    canvas.fillRect(rect = DashRect(x = x + w + mPx(m, 2.0), y = y + h * 0.28, width = mPx(m, 4.0), height = h * 0.44), color = withAlpha(DashColor(r = 200.0, g = 210.0, b = 220.0, a = 1.0), alpha))
+    val fw = (w - mPx(m, 6.0)) * dClamp(frac, 0.0, 1.0)
+    if (fw > 1.0) {
+        canvas.fillRect(rect = DashRect(x = x + mPx(m, 3.0), y = y + mPx(m, 3.0), width = fw, height = h - mPx(m, 6.0)), color = withAlpha(color, alpha))
+    }
+}
+
+// MARK: - Speed-reactive backdrop (main & power pages)
+//
+// Forward-flight "light tunnel" field, restraint first (Spec v3.2): the
+// layer stays near-black and every element is a thin streak, seam, ring or
+// small light behind all foreground content, so digits, ticks and the data
+// column keep full contrast. The vanishing point is passed in design
+// coordinates by each page (new main semicircle centre (420, 315), power
+// dial (300, 252)). Three layers build the tunnel: faint seam rays
+// converge on the vanishing point; expanding rings read as tunnel
+// cross-sections rushing past; and streak elements are born tiny and dim
+// at the vanishing point and rush toward the viewer — a cubic-eased depth
+// curve makes them accelerate as they approach, growing, brightening and
+// stretching into motion streaks before they exit the frame. Most streaks
+// fly the full radial field; the rest are corridor lights — ceiling bars,
+// side-wall bars and roadside lights — sweeping past along the tunnel
+// walls like the lamps of a real tunnel.
+//
+// Intensity is banded by real speed on smooth curves (no steps): around
+// 20 km/h only a sparse, slow shimmer; 40 clearly moving; 60 denser,
+// longer, faster; 80 the tunnel fully forms; 100 is full warp — densest,
+// longest, fastest. Colour is two-layered: the derived riding mode sets
+// the base tone (see bmwModeBackdropColor) and crossfades over ~0.5-1 s
+// when the mode changes, while speed drives intensity, brightness and
+// density on top of that tone, brightens blue-family tones toward cyan
+// near 60% of scale, and past ~72% turns a growing share of elements
+// amber/orange (cool and warm lamps coexisting, as in a lit tunnel), the
+// warm share strongest at full scale. Parked: the phase nearly stops and
+// alpha collapses to a faint shimmer over a slowly breathing glow. Cost
+// is bounded: one radial glow + 12 seams + 5 rings + at most 26 streaks,
+// all pure functions of (hash, accumulated phase) — no particle state.
+
+// Backdrop base tone per derived mode (background-only tints; the mode
+// badge keeps its own colours). P is the darkest blue-grey standby tone,
+// C a calm cyan-blue, A BMW blue, F a bright violet-blue, X1 orange and
+// X2 red-orange.
+private fun bmwModeBackdropColor(code: Int): DashColor {
+    if (code == 0) {
+        return DashColor(r = 62.0, g = 74.0, b = 92.0, a = 1.0)
+    }
+    if (code == 1) {
+        return DashColor(r = 62.0, g = 178.0, b = 208.0, a = 1.0)
+    }
+    if (code == 3) {
+        return DashColor(r = 140.0, g = 134.0, b = 255.0, a = 1.0)
+    }
+    if (code == 4) {
+        return DashColor(r = 255.0, g = 148.0, b = 54.0, a = 1.0)
+    }
+    if (code == 5) {
+        return DashColor(r = 255.0, g = 88.0, b = 44.0, a = 1.0)
+    }
+    return BMW_LBLUE
+}
+
+// Speed colour ramp for the ambient glow: cold deep blue when slow, BMW
+// blue, bright cyan-blue near 60% of scale, amber past 80%, strongest
+// orange at full scale.
+private fun bmwSpeedRampColor(sf: Double): DashColor {
+    val xs: List<Double> = listOf(0.0, 0.35, 0.62, 0.82, 1.0)
+    val cs: List<DashColor> = listOf(DashColor(r = 46.0, g = 96.0, b = 178.0, a = 1.0), DashColor(r = 90.0, g = 175.0, b = 255.0, a = 1.0), DashColor(r = 96.0, g = 216.0, b = 255.0, a = 1.0), DashColor(r = 255.0, g = 186.0, b = 110.0, a = 1.0), DashColor(r = 255.0, g = 138.0, b = 64.0, a = 1.0))
+    var i = 0
+    while (i < 4) {
+        if (sf <= xs[i + 1]) {
+            val t = dClamp((sf - xs[i]) / (xs[i + 1] - xs[i]), 0.0, 1.0)
+            return mixColor(cs[i], cs[i + 1], t)
+        }
+        i += 1
+    }
+    return cs[4]
+}
+
+private fun drawBmwSpeedBackdrop(canvas: DashCanvas, ctx: DashThemeContext, pal: DashThemePalette, rect: DashRect, alpha: Double, vpDesignX: Double, vpDesignY: Double) {
+    if (alpha <= 0.01) {
+        return
+    }
+    val m = ctx.metrics
+    val st = bmwCheckState
+    val sf = dClamp(st.bgSpeedFrac, 0.0, 1.0)
+    val curMode = bmwModeCode(ctx = ctx)
+    // Mode base tone with its own ~0.3 s time-constant smoothing, so a
+    // mode change crossfades over roughly 0.5-1 s instead of snapping.
+    if (st.bgTintStamp < 0.0) {
+        st.bgModeTint = bmwModeBackdropColor(curMode)
+        st.bgTintStamp = ctx.now
+    } else {
+        val dtT = dClamp(ctx.now - st.bgTintStamp, 0.0, 0.25)
+        st.bgTintStamp = ctx.now
+        val aT = 1.0 - dExp(-dtT / 0.30)
+        st.bgModeTint = mixColor(st.bgModeTint, bmwModeBackdropColor(curMode), aT)
+    }
+    val modeCol = st.bgModeTint
+    val blueFamily = curMode <= 3
+    // Speed warmth: nothing below ~72% of scale, full at the top.
+    val heat = smoothstep(dClamp((sf - 0.72) / 0.28, 0.0, 1.0))
+    // Ambient glow tint: mode tone blended toward the speed ramp, then
+    // warmed further at the top end.
+    var glowCol = mixColor(modeCol, bmwSpeedRampColor(sf), 0.40)
+    glowCol = mixColor(glowCol, DashColor(r = 255.0, g = 150.0, b = 66.0, a = 1.0), heat * 0.30)
+    // Vanishing point on the calling page's hero centre (design coords).
+    val vpX = mWx(m, vpDesignX)
+    val vpY = mHy(m, vpDesignY)
+    // Breathing base glow anchored on the vanishing point: gentle pulse
+    // while parked, steadier and stronger at speed.
+    val breath = 0.5 + 0.5 * dSin(ctx.now * 0.9)
+    val glowA = alpha * (0.045 + 0.045 * breath * (1.0 - sf) + 0.10 * sf)
+    canvas.drawRadialGlow(cx = vpX, cy = vpY, radius = rect.width * 0.62, innerColor = withAlpha(glowCol, glowA), outerColor = rgba(0.0, 0.0, 0.0, 0.0))
+    // Travel distance: far enough that rays exit through every edge.
+    val rMax = rect.width * 0.72
+    // Band shaping (smooth curves, no steps): live-element density
+    // saturates by ~55% of scale; the alpha scale separates the
+    // 20 / 40 / 60 / 80 / 100 bands.
+    val density = 0.34 + 0.66 * smoothstep(dClamp(sf / 0.55, 0.0, 1.0))
+    val alphaScale = 0.16 + 0.52 * sf * (0.40 + 0.60 * sf)
+    // Tunnel seams: static rays converging on the vanishing point.
+    var si = 0
+    while (si < 12) {
+        val th = (toDouble(si) / 12.0) * 2.0 * DASH_PI + 0.13
+        val sx = dCos(th)
+        val sy = dSin(th)
+        canvas.drawLine( x1 = vpX + sx * rMax * 0.10, y1 = vpY + sy * rMax * 0.10, x2 = vpX + sx * rMax * 1.04, y2 = vpY + sy * rMax * 1.04, color = withAlpha(glowCol, alpha * (0.05 + 0.06 * sf)), width = mLine(m, 1.1), cap = DashLineCap.BUTT )
+        si += 1
+    }
+    // Tunnel rings: expanding cross-sections on the same depth curve.
+    var gi = 0
+    while (gi < 5) {
+        val w = dRem(hashUnit(gi, 71) + st.bgPhase * 0.9, 1.0)
+        val rr = rMax * w * w * (0.30 + 0.70 * w)
+        val ringFade = 1.0 - 0.35 * smoothstep(dClamp((w - 0.90) / 0.10, 0.0, 1.0))
+        val ringA = alpha * (0.05 + 0.30 * sf) * (0.35 + 0.65 * w) * ringFade * 0.55
+        if (ringA > 0.004 && rr > mPx(m, 6.0)) {
+            canvas.drawArc(cx = vpX, cy = vpY, radius = rr, startDeg = 0.0, endDeg = 360.0, color = withAlpha(glowCol, ringA), lineWidth = mLine(m, 1.0 + 2.2 * w * w), cap = DashLineCap.BUTT)
+        }
+        gi += 1
+    }
+    // Warp streaks and corridor lights.
+    val warmFrac = heat * 0.55
+    val mid = dClamp(1.0 - dAbs(sf - 0.58) / 0.30, 0.0, 1.0)
+    var i = 0
+    while (i < 26) {
+        val hAng = hashUnit(i, 31)
+        val hOff = hashUnit(i, 41)
+        val hRate = hashUnit(i, 47)
+        val hVar = hashUnit(i, 59)
+        val live = hVar <= density || sf <= 0.02
+        if (live) {
+            // Corridor assignment: ceiling bars, roadside lights and
+            // side-wall bars sweep past along the tunnel walls; the rest
+            // fly the full radial field.
+            var theta = hAng * 2.0 * DASH_PI
+            var isLight = false
+            if (i % 6 == 5) {
+                isLight = true
+                val rightSide = hashUnit(i, 67) < 0.5
+                val corridor = if (rightSide) -0.85 else (DASH_PI + 0.85)
+                theta = corridor + (hAng - 0.5) * 0.20
+            } else if (i % 5 == 4) {
+                isLight = true
+                val rightSide = hashUnit(i, 67) < 0.5
+                val corridor = if (rightSide) 0.73 else (DASH_PI - 0.73)
+                theta = corridor + (hAng - 0.5) * 0.22
+            } else if (i % 7 == 3) {
+                isLight = true
+                val rightSide = hashUnit(i, 67) < 0.5
+                val corridor = if (rightSide) 0.0 else DASH_PI
+                theta = corridor + (hAng - 0.5) * 0.16
+            }
+            val dirX = dCos(theta)
+            val dirY = dSin(theta)
+            // Depth cycle: pure function of (hash offset, accumulated phase).
+            val z = dRem(hOff + st.bgPhase * (0.72 + 0.55 * hRate), 1.0)
+            // Cubic-eased radius: slow birth at the vanishing point, fast exit.
+            val r = rMax * z * z * (0.30 + 0.70 * z)
+            // Motion stretch grows with speed and proximity.
+            val stretch = (0.06 + 0.55 * sf) * (0.30 + 0.70 * z)
+            val tailR = dMax(0.0, r * (1.0 - stretch))
+            // Alpha: fade in at birth, brightest on approach, slight exit fade.
+            val birth = smoothstep(dClamp(z / 0.12, 0.0, 1.0))
+            val exitFade = 1.0 - 0.40 * smoothstep(dClamp((z - 0.92) / 0.08, 0.0, 1.0))
+            var a = alpha * birth * exitFade * alphaScale * (0.55 + 0.45 * hVar)
+            if (isLight) {
+                a *= 1.25
+            }
+            // Per-element colour: the mode tone is the base; blue-family
+            // tones brighten toward cyan near 60% of scale; past ~72% a
+            // growing share of elements burns amber/orange instead, so
+            // cool and warm lamps coexist at the top end.
+            var col = modeCol
+            if (hVar < warmFrac) {
+                col = mixColor(DashColor(r = 255.0, g = 178.0, b = 104.0, a = 1.0), DashColor(r = 255.0, g = 128.0, b = 54.0, a = 1.0), heat)
+                a *= 1.15
+            } else if (blueFamily) {
+                col = mixColor(modeCol, DashColor(r = 120.0, g = 226.0, b = 255.0, a = 1.0), mid * 0.40)
+            }
+            if (a > 0.004 && r > mPx(m, 3.0)) {
+                val hx = vpX + dirX * r
+                val hy = vpY + dirY * r
+                canvas.drawLine( x1 = vpX + dirX * tailR, y1 = vpY + dirY * tailR, x2 = hx, y2 = hy, color = withAlpha(col, a), width = mLine(m, 1.3 + 3.2 * z * z), cap = DashLineCap.ROUND )
+                if (isLight) {
+                    canvas.fillCircle(cx = hx, cy = hy, radius = mPx(m, 1.2 + 3.4 * z), color = withAlpha(col, a * 0.9))
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// MARK: - Bottom info band (shared by main & P pages)
+//
+// Sketch layout over a hairline at y=410: M tricolour stripes + "M5100",
+// trip ("本次里程"), tyre-pressure box (F/R bar, temps when sampled),
+// battery percent + icon ("电量"), range ("续航", real vehicle range —
+// the API has no odometer, so this cell never shows a fake total).
+// During boot the four data cells stagger in (1.80 + 0.08k); the logo is
+// drawn by the band only when drawLogo is true (the main page flies it
+// in separately during the first 0.95 s of the self-check).
+
+private fun drawBmwBottomBand(canvas: DashCanvas, ctx: DashThemeContext, pal: DashThemePalette, alpha: Double, bootT: Double, drawLogo: Boolean) {
+    if (alpha <= 0.01) {
+        return
+    }
+    val m = ctx.metrics
+    val s = ctx.s
+    val booting = bootT >= 0.0
+    fun cellA(k: Double): Double {
+        if (!booting) {
+            return 1.0
+        }
+        return dClamp((bootT - (1.80 + 0.08 * k)) / 0.12, 0.0, 1.0)
+    }
+    val hairA = if (booting) dClamp((bootT - 1.65) / 0.2, 0.0, 1.0) else 1.0
+    if (hairA > 0.01) {
+        canvas.drawLine(x1 = mWx(m, 24.0), y1 = mHy(m, 410.0), x2 = mWx(m, 824.0), y2 = mHy(m, 410.0), color = withAlpha(DashColor(r = 40.0, g = 46.0, b = 56.0, a = 1.0), alpha * hairA), width = mLine(m, 1.0), cap = DashLineCap.BUTT)
+    }
+    // Logo + model tag.
+    if (drawLogo) {
+        val logoA = 1.0
+        if (logoA > 0.01) {
+            drawBmwMStripes(canvas = canvas, m = m, cx = mWx(m, 58.0), cy = mHy(m, 440.0), w = mWx(m, 52.0), h = mHy(m, 32.0), alpha = alpha * logoA, p0 = 1.0, p1 = 1.0, p2 = 1.0)
+            canvas.drawText( text = "M5100", x = mWx(m, 92.0), y = mHy(m, 440.0), size = mSp(m, 24.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, alpha * logoA), align = DashTextAlign.LEFT )
+        }
+    }
+    // Trip (real displayed trip distance).
+    val aTrip = cellA(0.0)
+    if (aTrip > 0.01) {
+        canvas.drawText( text = "${fmt1(s.displayedTripDistanceKm)} km", x = mWx(m, 212.0), y = mHy(m, 430.0), size = mSp(m, 23.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, alpha * aTrip), align = DashTextAlign.LEFT, monoDigits = true )
+        canvas.drawText( text = "本次里程", x = mWx(m, 212.0), y = mHy(m, 458.0), size = mSp(m, 12.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha * aTrip), align = DashTextAlign.LEFT )
+    }
+    // Tyre-pressure box (real TPMS samples; "--" when the vehicle has none).
+    val aTire = cellA(1.0)
+    if (aTire > 0.01) {
+        val box = DashPath()
+        box.addRoundedRect(DashRect(x = mWx(m, 330.0), y = mHy(m, 418.0), width = mWx(m, 178.0), height = mHy(m, 50.0)), mPx(m, 8.0))
+        canvas.fillPath(path = box, color = withAlpha(DashColor(r = 10.0, g = 16.0, b = 26.0, a = 1.0), alpha * aTire * 0.85))
+        canvas.strokePath(path = box, color = withAlpha(pal.surfaceStroke, alpha * aTire), lineWidth = mLine(m, 1.5), cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+        val tires = ctx.effectiveTires
+        var frontText = "F  -- bar"
+        var rearText = "R  -- bar"
+        var frontCol = pal.textMuted
+        var rearCol = pal.textMuted
+        if (tires.hasSamples) {
+            val _opt1 = tires.frontPressureBar
+            if (_opt1 != null) {
+                val fp = _opt1
+                frontText = "F  ${fmt1(fp)} bar"
+                val _opt2 = tires.frontTemperatureC
+                if (_opt2 != null) {
+                    val ft = _opt2
+                    frontText = "${frontText} · ${fmt0(ft)}°"
+                }
+                frontCol = pal.textPrimary
+            }
+            val _opt3 = tires.rearPressureBar
+            if (_opt3 != null) {
+                val rp = _opt3
+                rearText = "R  ${fmt1(rp)} bar"
+                val _opt4 = tires.rearTemperatureC
+                if (_opt4 != null) {
+                    val rt = _opt4
+                    rearText = "${rearText} · ${fmt0(rt)}°"
+                }
+                rearCol = pal.textPrimary
+            }
+        }
+        canvas.drawText( text = frontText, x = mWx(m, 346.0), y = mHy(m, 433.0), size = mSp(m, 16.0), weight = DashFontWeight.BOLD, color = withAlpha(frontCol, alpha * aTire), align = DashTextAlign.LEFT, monoDigits = true )
+        canvas.drawText( text = rearText, x = mWx(m, 346.0), y = mHy(m, 455.0), size = mSp(m, 16.0), weight = DashFontWeight.BOLD, color = withAlpha(rearCol, alpha * aTire), align = DashTextAlign.LEFT, monoDigits = true )
+        canvas.drawText( text = "胎压", x = mWx(m, 494.0), y = mHy(m, 443.0), size = mSp(m, 13.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha * aTire), align = DashTextAlign.RIGHT )
+    }
+    // Battery (real percent + icon; low-charge colour logic).
+    val aBat = cellA(2.0)
+    if (aBat > 0.01) {
+        val bat = ctx.battery
+        var batCol = pal.accentRegen
+        var pctText = "--%"
+        if (bat.hasData) {
+            val _opt5 = bat.percent
+            if (_opt5 != null) {
+                val p = _opt5
+                pctText = "${p}%"
+                if (p < 20) {
+                    batCol = pal.accentDanger
+                } else if (p < 50) {
+                    batCol = pal.accentWarn
+                }
+            }
+        }
+        canvas.drawText( text = pctText, x = mWx(m, 540.0), y = mHy(m, 430.0), size = mSp(m, 23.0), weight = DashFontWeight.BOLD, color = withAlpha(if (bat.hasData) pal.textPrimary else pal.textMuted, alpha * aBat), align = DashTextAlign.LEFT, monoDigits = true )
+        canvas.drawText( text = "电量", x = mWx(m, 540.0), y = mHy(m, 458.0), size = mSp(m, 12.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha * aBat), align = DashTextAlign.LEFT )
+        drawBmwBatteryIcon( canvas = canvas, m = m, x = mWx(m, 610.0), y = mHy(m, 428.0), w = mWx(m, 34.0), h = mHy(m, 18.0), frac = if (bat.hasData) ctx.fx.batFrac else 0.0, color = batCol, alpha = alpha * aBat )
+    }
+    // Range (real vehicle range; "-- km" when the vehicle reports none).
+    val aRange = cellA(3.0)
+    if (aRange > 0.01) {
+        var rangeText = "-- km"
+        val _opt6 = s.vehicleRangeKm
+        if (_opt6 != null) {
+            val rng = _opt6
+            rangeText = "${fmt0(rng)} km"
+        }
+        canvas.drawText( text = rangeText, x = mWx(m, 824.0), y = mHy(m, 430.0), size = mSp(m, 23.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, alpha * aRange), align = DashTextAlign.RIGHT, monoDigits = true )
+        canvas.drawText( text = "续航", x = mWx(m, 824.0), y = mHy(m, 458.0), size = mSp(m, 12.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha * aRange), align = DashTextAlign.RIGHT )
+    }
+}
+
+// MARK: - Semicircle gauge (180deg -> 360deg, 0-120, screen-polar convention)
+
+private fun drawBmwSemiGauge(canvas: DashCanvas, m: DashScaleMetrics, pal: DashThemePalette, cx: Double, cy: Double, r: Double, valueKmh: Double, numberText: String, alpha: Double, arcColor: DashColor) {
+    if (alpha <= 0.01) {
+        return
+    }
+    val v = dClamp(valueKmh, 0.0, 120.0)
+    val lw = mLine(m, 7.0)
+    canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = 180.0, endDeg = 360.0, color = withAlpha(pal.trackFill, alpha), lineWidth = lw, cap = DashLineCap.BUTT)
+    canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = 330.0, endDeg = 360.0, color = withAlpha(pal.accentDanger, alpha * 0.85), lineWidth = lw, cap = DashLineCap.BUTT)
+    if (v > 0.2) {
+        val endDeg = 180.0 + v * 1.5
+        canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = 180.0, endDeg = endDeg, color = withAlpha(arcColor, alpha * 0.28), lineWidth = mLine(m, 14.0), cap = DashLineCap.BUTT)
+        canvas.drawArc(cx = cx, cy = cy, radius = r, startDeg = 180.0, endDeg = endDeg, color = withAlpha(arcColor, alpha), lineWidth = lw, cap = DashLineCap.BUTT)
+    }
+    // Ticks every 10, majors every 20 with labels; red from 100.
+    var tv = 0.0
+    while (tv <= 120.001) {
+        val isMajor = dRem(tv, 20.0) < 0.001
+        val th = (180.0 + tv * 1.5) * DASH_PI / 180.0
+        val outer = r - mPx(m, 4.0)
+        val inner = outer - mPx(m,if (isMajor) 16.0 else 10.0)
+        val tickCol = if (tv >= 100.0) pal.accentDanger else pal.textPrimary
+        canvas.drawLine( x1 = cx + inner * dCos(th), y1 = cy + inner * dSin(th), x2 = cx + outer * dCos(th), y2 = cy + outer * dSin(th), color = withAlpha(tickCol, alpha * (if (isMajor) 0.95 else 0.55)), width = mLine(m,if (isMajor) 3.0 else 2.0), cap = DashLineCap.BUTT )
+        if (isMajor) {
+            val lx = cx + (r - mPx(m, 40.0)) * dCos(th)
+            val ly = cy + (r - mPx(m, 40.0)) * dSin(th)
+            canvas.drawText( text = fmt0(tv), x = lx, y = ly, size = mSp(m, 20.0), weight = DashFontWeight.BOLD, color = withAlpha(tickCol, alpha * 0.9), align = DashTextAlign.CENTER, monoDigits = true )
+        }
+        tv += 10.0
+    }
+    // Needle + hub.
+    val nth = (180.0 + v * 1.5) * DASH_PI / 180.0
+    canvas.drawLine( x1 = cx, y1 = cy, x2 = cx + (r - mPx(m, 26.0)) * dCos(nth), y2 = cy + (r - mPx(m, 26.0)) * dSin(nth), color = withAlpha(BMW_LBLUE, alpha), width = mLine(m, 4.0), cap = DashLineCap.ROUND )
+    canvas.fillCircle(cx = cx, cy = cy, radius = mPx(m, 7.0), color = withAlpha(DashColor(r = 20.0, g = 26.0, b = 34.0, a = 1.0), alpha))
+    canvas.drawArc(cx = cx, cy = cy, radius = mPx(m, 7.0), startDeg = 0.0, endDeg = 360.0, color = withAlpha(BMW_LBLUE, alpha), lineWidth = mLine(m, 2.0), cap = DashLineCap.BUTT)
+    // Centre digits.
+    canvas.drawText( text = numberText, x = cx, y = cy - mPx(m, 79.0), size = mSp(m, 84.0), weight = DashFontWeight.HEAVY, color = withAlpha(pal.textPrimary, alpha), align = DashTextAlign.CENTER, monoDigits = true )
+    canvas.drawText( text = "km/h", x = cx, y = cy - mPx(m, 22.0), size = mSp(m, 20.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha), align = DashTextAlign.CENTER )
+}
+
+// MARK: - Power box (left of the gauge; real kW, G fallback per project convention)
+
+private fun drawBmwPowerBox(canvas: DashCanvas, ctx: DashThemeContext, pal: DashThemePalette, alpha: Double) {
+    if (alpha <= 0.01) {
+        return
+    }
+    val m = ctx.metrics
+    val box = DashPath()
+    box.addRoundedRect(DashRect(x = mWx(m, 36.0), y = mHy(m, 72.0), width = mWx(m, 160.0), height = mHy(m, 116.0)), mPx(m, 10.0))
+    canvas.fillPath(path = box, color = withAlpha(pal.surfaceFill, alpha * 0.5))
+    canvas.strokePath(path = box, color = withAlpha(pal.surfaceStroke, alpha), lineWidth = mLine(m, 1.5), cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+    canvas.drawText( text = "功率 POWER", x = mWx(m, 116.0), y = mHy(m, 91.0), size = mSp(m, 13.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha), align = DashTextAlign.CENTER )
+    if (ctx.signals.hasPower) {
+        val watts = ctx.power.watts ?: ctx.fx.lastValidPowerWatts
+        canvas.drawText( text = fmt1(watts / 1000.0), x = mWx(m, 136.0), y = mHy(m, 140.0), size = mSp(m, 44.0), weight = DashFontWeight.HEAVY, color = withAlpha(pal.textPrimary, alpha), align = DashTextAlign.RIGHT, monoDigits = true )
+        canvas.drawText( text = "KW", x = mWx(m, 144.0), y = mHy(m, 148.0), size = mSp(m, 18.0), weight = DashFontWeight.BOLD, color = withAlpha(BMW_LBLUE, alpha), align = DashTextAlign.LEFT )
+    } else {
+        // GPS-only fallback (project convention): longitudinal G, labelled.
+        canvas.drawText( text = fmtSigned2(ctx.s.longitudinalG), x = mWx(m, 116.0), y = mHy(m, 134.0), size = mSp(m, 32.0), weight = DashFontWeight.HEAVY, color = withAlpha(pal.textPrimary, alpha), align = DashTextAlign.CENTER, monoDigits = true )
+        canvas.drawText( text = "G · 纵向加速度", x = mWx(m, 116.0), y = mHy(m, 164.0), size = mSp(m, 12.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha), align = DashTextAlign.CENTER )
+    }
+}
+
+// MARK: - Music strip (under the gauge; real media session + verified lyrics)
+//
+// Line 1: "title · artist" from the phone media session. Line 2: the
+// current LRCLIB-verified synced lyric line when `media.lyricsLine` is
+// non-empty; otherwise a thin real progress bar with elapsed/total times.
+// No session: a single factual muted note — never fake track data.
+
+private fun drawBmwMusicStrip(canvas: DashCanvas, ctx: DashThemeContext, pal: DashThemePalette, alpha: Double) {
+    if (alpha <= 0.01) {
+        return
+    }
+    val m = ctx.metrics
+    val media = ctx.s.media
+    val cx = mWx(m, 420.0)
+    if (!media.hasData) {
+        canvas.drawText( text = "手机音乐未接入", x = cx, y = mHy(m, 337.0), size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha * 0.8), align = DashTextAlign.CENTER )
+        return
+    }
+    var titleLine = media.title
+    if (!media.artist.isEmpty()) {
+        titleLine = "${media.title} · ${media.artist}"
+    }
+    canvas.drawText( text = titleLine, x = cx, y = mHy(m, 335.0), size = mSp(m, 19.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, alpha), align = DashTextAlign.CENTER )
+    if (!media.lyricsLine.isEmpty()) {
+        canvas.drawText( text = media.lyricsLine, x = cx, y = mHy(m, 365.0), size = mSp(m, 15.0), weight = DashFontWeight.MEDIUM, color = withAlpha(DashColor(r = 125.0, g = 196.0, b = 255.0, a = 1.0), alpha), align = DashTextAlign.CENTER )
+        return
+    }
+    // No verified lyrics: real progress instead.
+    val cur = dMax(0.0, media.positionSec)
+    val dur = media.durationSec
+    val bx = mWx(m, 320.0)
+    val bw = mWx(m, 200.0)
+    val by = mHy(m, 365.0)
+    canvas.drawLine(x1 = bx, y1 = by, x2 = bx + bw, y2 = by, color = withAlpha(pal.trackFill, alpha), width = mLine(m, 3.0), cap = DashLineCap.ROUND)
+    if (dur > 0.0) {
+        canvas.drawLine(x1 = bx, y1 = by, x2 = bx + bw * dClamp(cur / dur, 0.0, 1.0), y2 = by, color = withAlpha(pal.textPrimary, alpha), width = mLine(m, 3.0), cap = DashLineCap.ROUND)
+    }
+    val curMin = floorInt(cur / 60.0)
+    val curSec = floorInt(cur - toDouble(curMin) * 60.0)
+    canvas.drawText( text = "${curMin}:${fmtInt2(curSec)}", x = mWx(m, 312.0), y = by, size = mSp(m, 12.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha), align = DashTextAlign.RIGHT, monoDigits = true )
+    if (dur > 0.0) {
+        val durMin = floorInt(dur / 60.0)
+        val durSec = floorInt(dur - toDouble(durMin) * 60.0)
+        canvas.drawText( text = "${durMin}:${fmtInt2(durSec)}", x = mWx(m, 528.0), y = by, size = mSp(m, 12.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, alpha), align = DashTextAlign.LEFT, monoDigits = true )
+    }
+}
+
+// MARK: - Main page (boot self-check + settled live cluster, sketch layout)
 
 private fun drawBmwMainPage(canvas: DashCanvas, ctx: DashThemeContext, stage: ResponsiveStage, pal: DashThemePalette, bootT: Double, modeCode: Int, modeColor: DashColor, modePulse: Double, pageAlpha: Double) {
     val m = ctx.metrics
-    val sp = ctx.screen
     val s = ctx.s
-    val workY = sp.topInset
-    val navEase = stage.navMixEase
-    val booting = bootT < 2.3
+    val booting = bootT < 2.2
 
     // Background ambience inside the work area (outer canvas stays pure black).
     val wr = stage.workRect
     canvas.fillLinearGradient( rect = wr, x1 = wr.minX, y1 = wr.minY, x2 = wr.minX, y2 = wr.maxY, colors = listOf(rgba(10.0, 13.0, 20.0, 1.0), rgba(6.0, 7.0, 11.0, 1.0)) )
+    drawBmwSpeedBackdrop(canvas = canvas, ctx = ctx, pal = pal, rect = wr, alpha = pageAlpha, vpDesignX = 420.0, vpDesignY = 300.0)
 
-    // Gauge geometry (shrinks toward the hero slot when navigation mounts).
-    val gx = dLerp(mWx(m, 283.0), stage.upperHeroSlot.rect.midX, navEase)
-    val gy = dLerp(mHy(m, 258.0), stage.upperHeroSlot.rect.midY, navEase)
-    val gr = dLerp(mPx(m, 172.0), dMin(stage.upperHeroSlot.rect.width, stage.upperHeroSlot.rect.height) * 0.44, navEase)
-    canvas.drawRadialGlow(cx = gx, cy = gy, radius = gr * 1.55, innerColor = withAlpha(modeColor, 0.10 * pageAlpha), outerColor = rgba(0.0, 0.0, 0.0, 0.0))
-
-    // Gauge value: boot sweep overrides, then live speed.
-    val gaugeMax = dMax(60.0, ceilDouble(dMax(40.0, s.maxScaleKmh) / 20.0) * 20.0)
+    // Semicircle gauge (fixed sketch geometry; centred slightly higher
+    // since the top status bar was removed by user request).
+    val gx = mWx(m, 420.0)
+    val gy = mHy(m, 300.0)
+    val gr = mPx(m, 185.0)
+    canvas.drawRadialGlow(cx = gx, cy = gy, radius = gr * 1.5, innerColor = withAlpha(modeColor, 0.10 * pageAlpha), outerColor = rgba(0.0, 0.0, 0.0, 0.0))
     var gaugeAlpha = pageAlpha
-    var gaugeFrac = dClamp(s.speedKmh / gaugeMax, 0.0, 1.0)
-    var gaugeNumber = "${iMax(0, roundInt(s.speedKmh))}"
+    var dispVal = s.speedKmh
     if (booting) {
-        gaugeAlpha = pageAlpha * dClamp((bootT - 0.25) / 0.2, 0.0, 1.0)
-        var sweep = 0.0
-        if (bootT < 0.35) {
-            sweep = 0.0
-        } else if (bootT < 0.85) {
-            sweep = smoothstep((bootT - 0.35) / 0.5)
-        } else if (bootT < 0.9) {
-            sweep = 1.0
-        } else if (bootT < 1.25) {
-            sweep = 1.0 - smoothstep((bootT - 0.9) / 0.35)
+        gaugeAlpha = pageAlpha * dClamp((bootT - 0.7) / 0.15, 0.0, 1.0)
+        if (bootT < 0.7) {
+            dispVal = 0.0
+        } else if (bootT < 1.125) {
+            dispVal = 120.0 * smoothstep((bootT - 0.7) / 0.425)
+        } else if (bootT < 1.55) {
+            dispVal = 120.0 * (1.0 - smoothstep((bootT - 1.125) / 0.425))
+        } else if (bootT < 1.75) {
+            dispVal = 0.0
+        }
+    }
+    val arcBase = mixColor(BMW_LBLUE, modeColor, 0.35)
+    val arcCol = mixColor(arcBase, pal.accentDanger, dClamp((dispVal - 94.0) / 26.0, 0.0, 1.0))
+    drawBmwSemiGauge( canvas = canvas, m = m, pal = pal, cx = gx, cy = gy, r = gr, valueKmh = dispVal, numberText = "${iMax(0, roundInt(dispVal))}", alpha = gaugeAlpha, arcColor = arcCol )
+
+    // M stripes: assemble at the gauge centre, then fly to the band slot.
+    if (booting && bootT < 0.95) {
+        if (bootT < 0.5) {
+            drawBmwMStripes( canvas = canvas, m = m, cx = mWx(m, 420.0), cy = mHy(m, 207.0), w = mWx(m, 118.0), h = mHy(m, 76.0), alpha = pageAlpha, p0 = dClamp(bootT / 0.24, 0.0, 1.0), p1 = dClamp((bootT - 0.13) / 0.24, 0.0, 1.0), p2 = dClamp((bootT - 0.26) / 0.24, 0.0, 1.0) )
         } else {
-            sweep = 0.0
-        }
-        if (bootT < 1.25) {
-            gaugeFrac = sweep
-            gaugeNumber = "${roundInt(sweep * gaugeMax)}"
-        }
-    }
-    val arcCol = mixColor(BMW_LBLUE, modeColor, 0.45)
-    val hotCol = mixColor(arcCol, pal.accentDanger, dClamp((gaugeFrac - 0.78) / 0.22, 0.0, 1.0))
-    drawBmwGauge( canvas = canvas, m = m, pal = pal, cx = gx, cy = gy, r = gr, frac = gaugeFrac, numberText = gaugeNumber, gaugeMax = gaugeMax, alpha = gaugeAlpha, arcColor = hotCol )
-
-    // Roundel: boot intro at screen centre, flies to the top-left badge.
-    val badgeX = mWx(m, 46.0)
-    val badgeY = workY + mHy(m, 22.0)
-    val badgeA = pageAlpha * (1.0 - navEase)
-    if (booting && bootT < 0.35) {
-        val k = smoothstep(dClamp(bootT / 0.35, 0.0, 1.0))
-        val rr = dLerp(mPx(m, 43.0), mPx(m, 62.0), k)
-        drawBmwRoundel(canvas = canvas, m = m, cx = sp.width * 0.5, cy = sp.height * 0.5, r = rr, alpha = pageAlpha * dClamp(bootT / 0.2, 0.0, 1.0))
-        val ta = dClamp((bootT - 0.17) / 0.13, 0.0, 1.0)
-        if (ta > 0.01) {
-            canvas.drawText( text = "SELF CHECK", x = sp.width * 0.5, y = sp.height * 0.5 + mHy(m, 108.0), size = mSp(m, 17.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textMuted, ta * pageAlpha), align = DashTextAlign.CENTER )
-        }
-    } else if (booting && bootT < 0.6) {
-        val k = smoothstep((bootT - 0.35) / 0.25)
-        val cxp = dLerp(sp.width * 0.5, badgeX, k)
-        val cyp = dLerp(sp.height * 0.5, badgeY, k)
-        val rr = dLerp(mPx(m, 62.0), mPx(m, 16.0), k)
-        drawBmwRoundel(canvas = canvas, m = m, cx = cxp, cy = cyp, r = rr, alpha = pageAlpha)
-    } else {
-        drawBmwRoundel(canvas = canvas, m = m, cx = badgeX, cy = badgeY, r = mPx(m, 16.0), alpha = badgeA)
-        if (badgeA > 0.01) {
-            canvas.drawText( text = "M5 · 100", x = badgeX + mWx(m, 24.0), y = badgeY, size = mSp(m, 16.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, badgeA), align = DashTextAlign.LEFT )
-        }
-    }
-
-    // Telltale band: boot lights everything, then extinguishes chip by chip.
-    val chipY = workY + mHy(m, 22.0)
-    val chipA = pageAlpha * (1.0 - navEase)
-    if (booting) {
-        val allIn = dClamp((bootT - 0.45) / 0.1, 0.0, 1.0)
-        // Extinguish order: ENG, BAT, TCS, ABS, BEAM, turnL, turnR from t=1.05, 0.05 apart.
-        val offs: List<Double> = listOf(1.05, 1.10, 1.15, 1.20, 1.25, 1.30, 1.35)
-        val alphas = mutableListOf<Double>()
-        var oi = 0
-        while (oi < 7) {
-            var a = allIn
-            if (bootT >= offs[oi]) {
-                a = allIn * dClamp(1.0 - (bootT - offs[oi]) / 0.06, 0.0, 1.0)
-            }
-            alphas.add(a * chipA)
-            oi += 1
-        }
-        drawBmwChip(canvas = canvas, m = m, cx = mWx(m, 356.0), cy = chipY, w = mWx(m, 54.0), label = "ENG", color = pal.accentDanger, alpha = alphas[0])
-        drawBmwChip(canvas = canvas, m = m, cx = mWx(m, 296.0), cy = chipY, w = mWx(m, 54.0), label = "BAT", color = pal.accentDanger, alpha = alphas[1])
-        drawBmwChip(canvas = canvas, m = m, cx = mWx(m, 416.0), cy = chipY, w = mWx(m, 54.0), label = "TCS", color = pal.accentWarn, alpha = alphas[2])
-        drawBmwChip(canvas = canvas, m = m, cx = mWx(m, 476.0), cy = chipY, w = mWx(m, 54.0), label = "ABS", color = pal.accentWarn, alpha = alphas[3])
-        drawBmwChip(canvas = canvas, m = m, cx = mWx(m, 545.0), cy = chipY, w = mWx(m, 62.0), label = "BEAM", color = pal.accentPrimary, alpha = alphas[4])
-        drawBmwTurnChip(canvas = canvas, m = m, cx = mWx(m, 180.0), cy = chipY, dirSign = -1.0, color = pal.accentRegen, alpha = alphas[5])
-        drawBmwTurnChip(canvas = canvas, m = m, cx = mWx(m, 605.0), cy = chipY, dirSign = 1.0, color = pal.accentRegen, alpha = alphas[6])
-    }
-    // READY once the self-check clears and the vehicle is parked.
-    var readyA = 0.0
-    if (booting) {
-        readyA = if (bootT >= 1.25) dClamp((bootT - 1.25) / 0.15, 0.0, 1.0) else 0.0
-    } else {
-        readyA = if (modeCode == 0) 1.0 else 0.0
-    }
-    if (readyA > 0.01) {
-        canvas.drawText( text = "READY", x = mWx(m, 610.0), y = chipY, size = mSp(m, 18.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.accentRegen, readyA * chipA), align = DashTextAlign.RIGHT )
-    }
-
-    // Right data column (below the native floating card zone), staggered in after boot.
-    val colX = mWx(m, 478.0)
-    val colR = mWx(m, 828.0)
-    var aMode = pageAlpha
-    var aBat = pageAlpha
-    var aRange = pageAlpha
-    var aTrip = pageAlpha
-    var aClock = pageAlpha
-    if (booting) {
-        aMode = pageAlpha * dClamp((bootT - 1.25) / 0.12, 0.0, 1.0)
-        aBat = pageAlpha * dClamp((bootT - 1.38) / 0.12, 0.0, 1.0)
-        aRange = pageAlpha * dClamp((bootT - 1.46) / 0.12, 0.0, 1.0)
-        aTrip = pageAlpha * dClamp((bootT - 1.54) / 0.12, 0.0, 1.0)
-        aClock = pageAlpha * dClamp((bootT - 1.62) / 0.12, 0.0, 1.0)
-    }
-    var rowY = mHy(m, 284.0)
-    val rowStep = mHy(m, 38.0)
-    // Mode row (letter pulses & recolours on change).
-    if (aMode > 0.01) {
-        canvas.drawText( text = "模式 MODE", x = colX, y = rowY, size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, aMode), align = DashTextAlign.LEFT )
-        val letterSize = mSp(m, 27.0) * (1.0 + 0.30 * (1.0 - modePulse))
-        canvas.drawText( text = bmwModeLetter(modeCode), x = colR - mWx(m, 118.0), y = rowY, size = letterSize, weight = DashFontWeight.HEAVY, color = withAlpha(modeColor, aMode), align = DashTextAlign.RIGHT )
-        canvas.drawText( text = bmwModeName(modeCode), x = colR, y = rowY, size = mSp(m, 19.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, aMode), align = DashTextAlign.RIGHT )
-    }
-    rowY += rowStep
-    // Battery row (real vehicle battery only; hidden when no data).
-    val bat = ctx.battery
-    if (bat.hasData && aBat > 0.01) {
-        canvas.drawText( text = "电量 BATTERY", x = colX, y = rowY, size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, aBat), align = DashTextAlign.LEFT )
-        val bx = mWx(m, 596.0)
-        val bw = mWx(m, 104.0)
-        val bh = mHy(m, 24.0)
-        val barPath = DashPath()
-        barPath.addRoundedRect(DashRect(x = bx, y = rowY - bh * 0.5, width = bw, height = bh), mPx(m, 5.0))
-        canvas.strokePath(path = barPath, color = withAlpha(pal.textMuted, aBat), lineWidth = mLine(m, 2.0), cap = DashLineCap.BUTT, join = DashLineJoin.MITER, dash = null)
-        canvas.fillRect(rect = DashRect(x = bx + bw + mWx(m, 3.0), y = rowY - bh * 0.25, width = mWx(m, 5.0), height = bh * 0.5), color = withAlpha(pal.textMuted, aBat))
-        var batCol = pal.accentRegen
-        val _opt1 = bat.percent
-        if (_opt1 != null) {
-            val p = _opt1
-            if (p < 20) {
-                batCol = pal.accentDanger
-            } else if (p < 50) {
-                batCol = pal.accentWarn
+            val p = smoothstep((bootT - 0.5) / 0.45)
+            drawBmwMStripes( canvas = canvas, m = m, cx = mWx(m, dLerp(420.0, 58.0, p)), cy = mHy(m, dLerp(207.0, 440.0, p)), w = mWx(m, dLerp(118.0, 52.0, p)), h = mHy(m, dLerp(76.0, 32.0, p)), alpha = pageAlpha, p0 = 1.0, p1 = 1.0, p2 = 1.0 )
+            if (p > 0.01) {
+                canvas.drawText( text = "M5100", x = mWx(m, 92.0), y = mHy(m, 440.0), size = mSp(m, 24.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, pageAlpha * p), align = DashTextAlign.LEFT )
             }
         }
-        val fillW = (bw - mPx(m, 6.0)) * dClamp(ctx.fx.batFrac, 0.0, 1.0)
-        if (fillW > 1.0) {
-            val fillPath = DashPath()
-            fillPath.addRoundedRect(DashRect(x = bx + mPx(m, 3.0), y = rowY - bh * 0.5 + mPx(m, 3.0), width = fillW, height = bh - mPx(m, 6.0)), mPx(m, 3.0))
-            canvas.fillPath(path = fillPath, color = withAlpha(batCol, aBat))
-        }
-        var batText = ""
-        val _opt2 = bat.percent
-        if (_opt2 != null) {
-            val p = _opt2
-            batText = "${p}%"
-        }
-        val _opt3 = bat.voltageText
-        if (_opt3 != null) {
-            val vt = _opt3
-            batText = if (batText.isEmpty()) vt else "${batText} · ${vt}"
-        }
-        canvas.drawText( text = batText, x = colR, y = rowY, size = mSp(m, 21.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, aBat), align = DashTextAlign.RIGHT, monoDigits = true )
-        rowY += rowStep
-    }
-    // Range row (only when the vehicle reports range).
-    val _opt4 = s.vehicleRangeKm
-    if (_opt4 != null) {
-        val rng = _opt4
-        if (aRange > 0.01) {
-            canvas.drawText( text = "续航 RANGE", x = colX, y = rowY, size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, aRange), align = DashTextAlign.LEFT )
-            canvas.drawText( text = "${fmt0(rng)} km", x = colR, y = rowY, size = mSp(m, 21.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, aRange), align = DashTextAlign.RIGHT, monoDigits = true )
-        }
-        rowY += rowStep
-    }
-    // Trip row.
-    if (aTrip > 0.01) {
-        canvas.drawText( text = "小计 TRIP", x = colX, y = rowY, size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, aTrip), align = DashTextAlign.LEFT )
-        canvas.drawText( text = "${fmt1(s.displayedTripDistanceKm)} km", x = colR, y = rowY, size = mSp(m, 21.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, aTrip), align = DashTextAlign.RIGHT, monoDigits = true )
-    }
-    rowY += rowStep
-    // Clock row (+ real temperature when the weather feed has one).
-    if (aClock > 0.01) {
-        canvas.drawText( text = "时间 TIME", x = colX, y = rowY, size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, aClock), align = DashTextAlign.LEFT )
-        var clockText = snapshotClockText(s)
-        val _opt5 = s.weather.temperatureC
-        if (_opt5 != null) {
-            val tc = _opt5
-            clockText = "${clockText}  ${fmt0(tc)}°C"
-        }
-        canvas.drawText( text = clockText, x = colR, y = rowY, size = mSp(m, 21.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, aClock), align = DashTextAlign.RIGHT, monoDigits = true )
     }
 
-    // Compact frameless tire pressure (only when the vehicle reports TPMS).
-    if (hasPriorityTirePressure(ctx)) {
-        val tpRect = DashRect(x = mWx(m, 300.0), y = mHy(m, 450.0), width = mWx(m, 248.0), height = mHy(m, 22.0))
-        drawTirePressureWidget(canvas = canvas, rect = tpRect, ctx = ctx, pal = pal, showFrame = false)
-    }
-
-    // M tricolour stripes, bottom-left.
-    var aM = pageAlpha
-    if (booting) {
-        aM = pageAlpha * dClamp((bootT - 1.67) / 0.12, 0.0, 1.0)
-    }
-    if (aM > 0.01) {
-        val stripeCols: List<DashColor> = listOf(BMW_STRIPE_SKY, BMW_MID_BLUE, pal.accentDanger)
-        var i = 0
-        while (i < 3) {
-            val xx = mWx(m, 36.0 + toDouble(i) * 16.0)
-            val poly = DashPath()
-            poly.moveTo(xx, mHy(m, 452.0))
-            poly.lineTo(xx + mWx(m, 10.0), mHy(m, 452.0))
-            poly.lineTo(xx + mWx(m, 22.0), mHy(m, 424.0))
-            poly.lineTo(xx + mWx(m, 12.0), mHy(m, 424.0))
-            poly.close()
-            canvas.fillPath(path = poly, color = withAlpha(stripeCols[i], aM))
-            i += 1
-        }
-        canvas.drawText( text = "M PERFORMANCE STYLE", x = mWx(m, 100.0), y = mHy(m, 438.0), size = mSp(m, 12.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textMuted, aM), align = DashTextAlign.LEFT )
-    }
+    // Power box, music strip, bottom band stagger in after the sweep.
+    val powerA = if (booting) dClamp((bootT - 1.55) / 0.25, 0.0, 1.0) else 1.0
+    drawBmwPowerBox(canvas = canvas, ctx = ctx, pal = pal, alpha = pageAlpha * powerA)
+    val musicA = if (booting) dClamp((bootT - 1.75) / 0.25, 0.0, 1.0) else 1.0
+    drawBmwMusicStrip(canvas = canvas, ctx = ctx, pal = pal, alpha = pageAlpha * musicA)
+    drawBmwBottomBand( canvas = canvas, ctx = ctx, pal = pal, alpha = pageAlpha, bootT = if (booting) bootT else -1.0, drawLogo = !(booting && bootT < 0.95) )
 
     // Pluggable frameless navigation viewport (zero pixels when not navigating).
     drawNavViewportWidget( canvas = canvas, slot = stage.navSlot, slideOffsetX = stage.navSlideOffsetX, ctx = ctx, pal = pal, frameStyle = NavFrameStyle.SEAMLESS_VIGNETTE )
@@ -514,6 +745,7 @@ private fun drawBmwPowerPage(canvas: DashCanvas, ctx: DashThemeContext, pal: Das
     val s = ctx.s
     val wr = ctx.screen
     canvas.fillLinearGradient( rect = DashRect(x = 0.0, y = wr.topInset, width = wr.width, height = wr.height - wr.topInset), x1 = 0.0, y1 = wr.topInset, x2 = 0.0, y2 = wr.height, colors = listOf(rgba(10.0, 13.0, 20.0, 1.0), rgba(6.0, 7.0, 11.0, 1.0)) )
+    drawBmwSpeedBackdrop( canvas = canvas, ctx = ctx, pal = pal, rect = DashRect(x = 0.0, y = wr.topInset, width = wr.width, height = wr.height - wr.topInset), alpha = pageAlpha, vpDesignX = 300.0, vpDesignY = 252.0 )
     canvas.drawText( text = "功率 POWER", x = mWx(m, 36.0), y = wr.topInset + mHy(m, 26.0), size = mSp(m, 16.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.LEFT )
     val cx = mWx(m, 300.0)
     val cy = mHy(m, 252.0)
@@ -560,62 +792,267 @@ private fun drawBmwPowerPage(canvas: DashCanvas, ctx: DashThemeContext, pal: Das
     }
     // Shared bottom strip: clock + voltage when present.
     canvas.drawText( text = snapshotClockText(s), x = mWx(m, 36.0), y = mHy(m, 448.0), size = mSp(m, 19.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, pageAlpha), align = DashTextAlign.LEFT, monoDigits = true )
-    val _opt6 = ctx.battery.voltageText
-    if (_opt6 != null) {
-        val vt = _opt6
+    val _opt7 = ctx.battery.voltageText
+    if (_opt7 != null) {
+        val vt = _opt7
         canvas.drawText( text = vt, x = rr2, y = mHy(m, 448.0), size = mSp(m, 19.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textPrimary, pageAlpha), align = DashTextAlign.RIGHT, monoDigits = true )
     }
 }
 
-// MARK: - Music page (visual demo — the theme API exposes no media source)
+// MARK: - P page backdrop (calm horizontal particles)
+//
+// Parked counterpart to the tunnel backdrop: ~30 faint blue dots and
+// short streaks drift horizontally at 7-26 design px/s across the frame
+// (pure functions of hash + wall clock, no state). The native floating
+// card zone (design x 584-768, y 48-216) is kept completely clear —
+// particles that would enter it are skipped, on top of the renderer's
+// own keepout clipping.
 
-private fun drawBmwMusicPage(canvas: DashCanvas, ctx: DashThemeContext, pal: DashThemePalette, modeColor: DashColor, pageAlpha: Double) {
+private fun drawBmwParkBackdrop(canvas: DashCanvas, ctx: DashThemeContext, alpha: Double) {
+    if (alpha <= 0.01) {
+        return
+    }
+    val m = ctx.metrics
+    canvas.drawRadialGlow(cx = mWx(m, 424.0), cy = mHy(m, 250.0), radius = mPx(m, 330.0), innerColor = rgba(16.0, 42.0, 78.0, 0.13 * alpha), outerColor = rgba(0.0, 0.0, 0.0, 0.0))
+    val cols: List<DashColor> = listOf(DashColor(r = 96.0, g = 158.0, b = 255.0, a = 1.0), DashColor(r = 110.0, g = 190.0, b = 255.0, a = 1.0), DashColor(r = 80.0, g = 130.0, b = 220.0, a = 1.0), DashColor(r = 140.0, g = 200.0, b = 255.0, a = 1.0))
+    var i = 0
+    while (i < 30) {
+        val h1 = hashUnit(i, 911)
+        val h2 = hashUnit(i, 913)
+        val h3 = hashUnit(i, 917)
+        val h4 = hashUnit(i, 919)
+        val h5 = hashUnit(i, 923)
+        val y = 58.0 + h2 * 344.0
+        val speed = 7.0 + 19.0 * h3
+        val x = dRem(h4 * 908.0 + speed * ctx.now, 908.0) - 30.0
+        var len = 34.0
+        if (h5 < 0.40) {
+            len = 0.0
+        } else if (h5 < 0.55) {
+            len = 8.0
+        } else if (h5 < 0.70) {
+            len = 14.0
+        } else if (h5 < 0.85) {
+            len = 22.0
+        }
+        // Native floating-card keepout (with a small pad): skip.
+        val inKeep = x + len > 578.0 && x < 774.0 && y > 42.0 && y < 222.0
+        if (!inKeep) {
+            val a = alpha * (0.12 + 0.24 * h1)
+            val col = cols[i % 4]
+            if (len <= 0.0) {
+                canvas.fillCircle(cx = mWx(m, x), cy = mHy(m, y), radius = mPx(m, 1.0 + 1.1 * h1), color = withAlpha(col, a))
+            } else {
+                canvas.drawLine(x1 = mWx(m, x), y1 = mHy(m, y), x2 = mWx(m, x + len), y2 = mHy(m, y), color = withAlpha(col, a), width = mLine(m, 1.4), cap = DashLineCap.ROUND)
+            }
+        }
+        i += 1
+    }
+}
+
+// MARK: - Scooter silhouette (pure vector tracing of the reference artwork)
+//
+// Community themes are pure-vector (the sync validator forbids drawImage),
+// so the generated M5-style artwork is traced here as a dark filled side
+// profile with blue rim light: windscreen edge, front crease, seat line,
+// rear panel, floorboard edge and wheel-arch arcs. It is a stylised line
+// tracing of the reference composition (side profile facing left), not
+// the bitmap itself.
+//
+// Round 7: the tracing is pre-scaled by 0.80 (transform baked into the
+// constants — the sync transpiler has no local functions) so the whole
+// bike sits in the P page's mid-lower zone
+// (design x 199-547, y 179-395): windscreen tip well below the music
+// block, ground shadow clear of the bottom band. The old full-size
+// placement (y 124-412) let the windscreen line slash through the music
+// title/progress rows. The mirror stalk/dot is dropped — at this size it
+// read as stray clutter crossing the text zone.
+
+private fun drawBmwScooterSilhouette(canvas: DashCanvas, m: DashScaleMetrics, alpha: Double) {
+    if (alpha <= 0.01) {
+        return
+    }
+    // Ground glow + shadow.
+    canvas.drawRadialGlow(cx = mWx(m, 375.0), cy = mHy(m, 377.0), radius = mPx(m, 168.0), innerColor = rgba(38.0, 105.0, 185.0, 0.10 * alpha), outerColor = rgba(0.0, 0.0, 0.0, 0.0))
+    val shadow = DashPath()
+    shadow.moveTo(mWx(m, 207.0), mHy(m, 383.4))
+    shadow.quadTo(mWx(m, 375.0), mHy(m, 372.2), mWx(m, 543.0), mHy(m, 383.4))
+    shadow.quadTo(mWx(m, 375.0), mHy(m, 394.6), mWx(m, 207.0), mHy(m, 383.4))
+    shadow.close()
+    canvas.fillPath(path = shadow, color = rgba(0.0, 0.0, 0.0, 0.35 * alpha))
+    // Body blob (side profile, facing left; wheels are drawn over it).
+    val body = DashPath()
+    body.moveTo(mWx(m, 231.8), mHy(m, 181.8))
+    body.quadTo(mWx(m, 217.4), mHy(m, 209.0), mWx(m, 209.4), mHy(m, 236.2))
+    body.quadTo(mWx(m, 199.8), mHy(m, 260.2), mWx(m, 204.6), mHy(m, 282.6))
+    body.quadTo(mWx(m, 211.0), mHy(m, 314.6), mWx(m, 241.4), mHy(m, 332.2))
+    body.lineTo(mWx(m, 303.8), mHy(m, 340.2))
+    body.lineTo(mWx(m, 423.8), mHy(m, 340.2))
+    body.quadTo(mWx(m, 467.0), mHy(m, 335.4), mWx(m, 487.8), mHy(m, 309.8))
+    body.quadTo(mWx(m, 511.8), mHy(m, 282.6), mWx(m, 518.2), mHy(m, 257.0))
+    body.quadTo(mWx(m, 483.0), mHy(m, 244.2), mWx(m, 433.4), mHy(m, 250.6))
+    body.quadTo(mWx(m, 379.0), mHy(m, 255.4), mWx(m, 348.6), mHy(m, 261.8))
+    body.quadTo(mWx(m, 319.8), mHy(m, 266.6), mWx(m, 310.2), mHy(m, 249.0))
+    body.quadTo(mWx(m, 299.0), mHy(m, 220.2), mWx(m, 292.6), mHy(m, 199.4))
+    body.quadTo(mWx(m, 275.0), mHy(m, 183.4), mWx(m, 252.6), mHy(m, 180.2))
+    body.quadTo(mWx(m, 239.8), mHy(m, 178.6), mWx(m, 231.8), mHy(m, 181.8))
+    body.close()
+    canvas.fillPath(path = body, color = rgba(17.0, 24.0, 36.0, 0.94 * alpha))
+    // Handlebar (dark, over the body top; mirror stalk dropped in round 7).
+    canvas.drawLine(x1 = mWx(m, 275.0), y1 = mHy(m, 189.8), x2 = mWx(m, 300.6), y2 = mHy(m, 183.4), color = rgba(17.0, 24.0, 36.0, alpha), width = mLine(m, 4.0), cap = DashLineCap.ROUND)
+    // Wheels: tyre ring, rim ring, spokes, hub.
+    var wi = 0
+    while (wi < 2) {
+        val wcx = if (wi == 0) mWx(m, 249.4) else mWx(m, 492.6)
+        val wcy = mHy(m, 346.6)
+        canvas.drawArc(cx = wcx, cy = wcy, radius = mPx(m, 31.2), startDeg = 0.0, endDeg = 360.0, color = rgba(8.0, 10.0, 14.0, 0.95 * alpha), lineWidth = mLine(m, 10.4), cap = DashLineCap.BUTT)
+        canvas.drawArc(cx = wcx, cy = wcy, radius = mPx(m, 21.6), startDeg = 0.0, endDeg = 360.0, color = rgba(120.0, 140.0, 165.0, 0.55 * alpha), lineWidth = mLine(m, 1.6), cap = DashLineCap.BUTT)
+        var sk = 0
+        while (sk < 5) {
+            val th = (20.0 + toDouble(sk) * 72.0) * DASH_PI / 180.0
+            canvas.drawLine( x1 = wcx, y1 = wcy, x2 = wcx + mPx(m, 20.0) * dCos(th), y2 = wcy + mPx(m, 20.0) * dSin(th), color = rgba(120.0, 140.0, 165.0, 0.40 * alpha), width = mLine(m, 1.6), cap = DashLineCap.BUTT )
+            sk += 1
+        }
+        canvas.fillCircle(cx = wcx, cy = wcy, radius = mPx(m, 4.0), color = rgba(120.0, 140.0, 165.0, 0.6 * alpha))
+        wi += 1
+    }
+    // Rim light: glow pass (wide, faint) then core pass (thin, bright).
+    var pass = 0
+    while (pass < 2) {
+        val glowPass = pass == 0
+        val lc = if (glowPass) rgba(90.0, 175.0, 255.0, 0.16 * alpha) else rgba(140.0, 205.0, 255.0, 0.85 * alpha)
+        val lw = if (glowPass) mLine(m, 4.0) else mLine(m, 1.4)
+        val screen = DashPath()
+        screen.moveTo(mWx(m, 231.8), mHy(m, 181.8))
+        screen.quadTo(mWx(m, 217.4), mHy(m, 209.0), mWx(m, 209.4), mHy(m, 236.2))
+        canvas.strokePath(path = screen, color = lc, lineWidth = lw, cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+        val crease = DashPath()
+        crease.moveTo(mWx(m, 215.8), mHy(m, 252.2))
+        crease.quadTo(mWx(m, 227.0), mHy(m, 282.6), mWx(m, 239.8), mHy(m, 305.0))
+        canvas.strokePath(path = crease, color = lc, lineWidth = lw, cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+        val seat = DashPath()
+        seat.moveTo(mWx(m, 348.6), mHy(m, 261.8))
+        seat.quadTo(mWx(m, 428.6), mHy(m, 249.0), mWx(m, 515.0), mHy(m, 255.4))
+        canvas.strokePath(path = seat, color = lc, lineWidth = lw, cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+        val rear = DashPath()
+        rear.moveTo(mWx(m, 487.8), mHy(m, 309.8))
+        rear.quadTo(mWx(m, 508.6), mHy(m, 282.6), mWx(m, 515.0), mHy(m, 261.8))
+        canvas.strokePath(path = rear, color = lc, lineWidth = lw, cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+        canvas.drawLine(x1 = mWx(m, 303.8), y1 = mHy(m, 340.2), x2 = mWx(m, 423.8), y2 = mHy(m, 340.2), color = lc, width = lw, cap = DashLineCap.ROUND)
+        canvas.drawArc(cx = mWx(m, 249.4), cy = mHy(m, 346.6), radius = mPx(m, 37.6), startDeg = 180.0, endDeg = 360.0, color = lc, lineWidth = lw, cap = DashLineCap.ROUND)
+        canvas.drawArc(cx = mWx(m, 492.6), cy = mHy(m, 346.6), radius = mPx(m, 37.6), startDeg = 180.0, endDeg = 360.0, color = lc, lineWidth = lw, cap = DashLineCap.ROUND)
+        pass += 1
+    }
+    // Headlight slit (bright core only).
+    canvas.drawLine(x1 = mWx(m, 205.4), y1 = mHy(m, 255.4), x2 = mWx(m, 224.6), y2 = mHy(m, 260.2), color = rgba(190.0, 225.0, 255.0, 0.9 * alpha), width = mLine(m, 1.6), cap = DashLineCap.ROUND)
+}
+
+// MARK: - P page (parked 6 s: scooter hero + real music + shared bars)
+//
+// Replaces the old standalone music page: the parked screen now carries
+// the music module itself (stylised vinyl cover, real title/artist and
+// progress from the phone media session; labelled demo when no session),
+// the vector scooter silhouette in the mid-lower centre, a P badge at
+// its lower left, and the same bottom band as the main page. The old top
+// status bar was removed entirely in round 7 (user request — it was the
+// main source of crowding). The top-right stays pure black for the
+// native floating card (particles avoid it too).
+//
+// Round 7 zoning (design coords, no shared bands): music block
+// y 40-165 at the top-left, scooter y 179-395 below it, bottom band
+// hairline at y 410. Every zone keeps clear air from its neighbours.
+
+private fun drawBmwParkPage(canvas: DashCanvas, ctx: DashThemeContext, pal: DashThemePalette, modeColor: DashColor, pageAlpha: Double) {
     val m = ctx.metrics
     val sp = ctx.screen
+    val s = ctx.s
     canvas.fillLinearGradient( rect = DashRect(x = 0.0, y = sp.topInset, width = sp.width, height = sp.height - sp.topInset), x1 = 0.0, y1 = sp.topInset, x2 = 0.0, y2 = sp.height, colors = listOf(rgba(10.0, 13.0, 20.0, 1.0), rgba(6.0, 7.0, 11.0, 1.0)) )
-    canvas.drawText( text = "音乐 MEDIA", x = mWx(m, 36.0), y = sp.topInset + mHy(m, 26.0), size = mSp(m, 16.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.LEFT )
-    val cx = mWx(m, 268.0)
-    val cy = mHy(m, 252.0)
-    canvas.drawRadialGlow(cx = cx, cy = cy, radius = mPx(m, 150.0), innerColor = withAlpha(modeColor, 0.08 * pageAlpha), outerColor = rgba(0.0, 0.0, 0.0, 0.0))
-    drawBmwRoundel(canvas = canvas, m = m, cx = cx, cy = cy, r = mPx(m, 56.0), alpha = pageAlpha)
-    canvas.drawArc(cx = cx, cy = cy, radius = mPx(m, 74.0), startDeg = 0.0, endDeg = 360.0, color = withAlpha(pal.textMuted, pageAlpha * 0.5), lineWidth = mLine(m, 1.5), cap = DashLineCap.BUTT)
+    drawBmwParkBackdrop(canvas = canvas, ctx = ctx, alpha = pageAlpha)
+    drawBmwScooterSilhouette(canvas = canvas, m = m, alpha = pageAlpha)
 
-    val tx = mWx(m, 440.0)
-    canvas.drawText( text = "正在播放 · 演示", x = tx, y = mHy(m, 148.0), size = mSp(m, 14.0), weight = DashFontWeight.BOLD, color = withAlpha(pal.accentWarn, pageAlpha), align = DashTextAlign.LEFT )
-    canvas.drawText( text = "演示曲目 Demo Track", x = tx, y = mHy(m, 192.0), size = mSp(m, 31.0), weight = DashFontWeight.HEAVY, color = withAlpha(pal.textPrimary, pageAlpha), align = DashTextAlign.LEFT )
-    canvas.drawText( text = "占位演示数据 · 主题 API 无媒体数据源", x = tx, y = mHy(m, 228.0), size = mSp(m, 15.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.LEFT )
-    // Demo progress (loops on the wall clock; clearly labelled as a demo above).
-    val dur = 214.0
-    val cur = dRem(ctx.now, dur)
-    val bx = tx
-    val bw = mWx(m, 360.0)
-    val by = mHy(m, 292.0)
-    canvas.drawLine(x1 = bx, y1 = by, x2 = bx + bw, y2 = by, color = withAlpha(pal.trackFill, pageAlpha), width = mLine(m, 4.0), cap = DashLineCap.ROUND)
-    canvas.drawLine(x1 = bx, y1 = by, x2 = bx + bw * (cur / dur), y2 = by, color = withAlpha(pal.textPrimary, pageAlpha), width = mLine(m, 4.0), cap = DashLineCap.ROUND)
+    // Bottom band (settled state).
+    drawBmwBottomBand(canvas = canvas, ctx = ctx, pal = pal, alpha = pageAlpha, bootT = -1.0, drawLogo = true)
+
+    // Music module: vinyl cover box + title/artist/progress. Its own
+    // block at the top-left (y 40-165), clear of everything else.
+    val cover = DashPath()
+    cover.addRoundedRect(DashRect(x = mWx(m, 36.0), y = mHy(m, 40.0), width = mWx(m, 104.0), height = mHy(m, 104.0)), mPx(m, 10.0))
+    canvas.fillPath(path = cover, color = withAlpha(DashColor(r = 14.0, g = 22.0, b = 36.0, a = 1.0), pageAlpha))
+    canvas.strokePath(path = cover, color = withAlpha(DashColor(r = 70.0, g = 88.0, b = 110.0, a = 1.0), pageAlpha), lineWidth = mLine(m, 1.0), cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+    val vcx = mWx(m, 88.0)
+    val vcy = mHy(m, 92.0)
+    canvas.fillCircle(cx = vcx, cy = vcy, radius = mPx(m, 40.0), color = withAlpha(DashColor(r = 8.0, g = 10.0, b = 14.0, a = 1.0), pageAlpha))
+    canvas.drawArc(cx = vcx, cy = vcy, radius = mPx(m, 40.0), startDeg = 0.0, endDeg = 360.0, color = withAlpha(DashColor(r = 58.0, g = 72.0, b = 92.0, a = 1.0), pageAlpha), lineWidth = mLine(m, 1.0), cap = DashLineCap.BUTT)
+    canvas.drawArc(cx = vcx, cy = vcy, radius = mPx(m, 33.0), startDeg = 0.0, endDeg = 360.0, color = withAlpha(DashColor(r = 34.0, g = 44.0, b = 60.0, a = 1.0), pageAlpha), lineWidth = mLine(m, 1.0), cap = DashLineCap.BUTT)
+    canvas.drawArc(cx = vcx, cy = vcy, radius = mPx(m, 27.0), startDeg = 0.0, endDeg = 360.0, color = withAlpha(DashColor(r = 34.0, g = 44.0, b = 60.0, a = 1.0), pageAlpha), lineWidth = mLine(m, 1.0), cap = DashLineCap.BUTT)
+    canvas.drawArc(cx = vcx, cy = vcy, radius = mPx(m, 40.0), startDeg = -60.0, endDeg = 40.0, color = withAlpha(BMW_LBLUE, pageAlpha), lineWidth = mLine(m, 2.0), cap = DashLineCap.ROUND)
+    canvas.fillCircle(cx = vcx, cy = vcy, radius = mPx(m, 13.0), color = withAlpha(DashColor(r = 0.0, g = 82.0, b = 170.0, a = 1.0), pageAlpha))
+    canvas.fillCircle(cx = vcx, cy = vcy, radius = mPx(m, 2.6), color = withAlpha(DashColor(r = 10.0, g = 14.0, b = 20.0, a = 1.0), pageAlpha))
+
+    // Resolve display data: real session, or clearly labelled demo.
+    val media = s.media
+    val real = media.hasData
+    var titleText = "演示曲目 Demo Track"
+    var artistText = "占位演示数据 · 未读到手机播放信息"
+    var cur = dRem(ctx.now, 214.0)
+    var dur = 214.0
+    var playing = false
+    if (real) {
+        titleText = media.title
+        artistText = if (media.artist.isEmpty()) "手机播放器" else media.artist
+        cur = dMax(0.0, media.positionSec)
+        dur = media.durationSec
+        playing = media.isPlaying
+    }
+    canvas.drawText( text = if (real) "音乐 MEDIA" else "音乐 MEDIA · 演示", x = mWx(m, 160.0), y = mHy(m, 58.0), size = mSp(m, 15.0), weight = DashFontWeight.MEDIUM, color = withAlpha(if (real) BMW_LBLUE else pal.accentWarn, pageAlpha), align = DashTextAlign.LEFT )
+    canvas.drawText( text = titleText, x = mWx(m, 160.0), y = mHy(m, 90.0), size = mSp(m, 26.0), weight = DashFontWeight.HEAVY, color = withAlpha(pal.textPrimary, pageAlpha), align = DashTextAlign.LEFT )
+    canvas.drawText( text = artistText, x = mWx(m, 160.0), y = mHy(m, 118.0), size = mSp(m, 15.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.LEFT )
+    // Progress line + times.
+    val px0 = mWx(m, 160.0)
+    val px1 = mWx(m, 480.0)
+    val py = mHy(m, 138.0)
+    canvas.drawLine(x1 = px0, y1 = py, x2 = px1, y2 = py, color = withAlpha(pal.trackFill, pageAlpha), width = mLine(m, 3.0), cap = DashLineCap.ROUND)
+    if (dur > 0.0) {
+        val fx = px0 + (px1 - px0) * dClamp(cur / dur, 0.0, 1.0)
+        canvas.drawLine(x1 = px0, y1 = py, x2 = fx, y2 = py, color = withAlpha(BMW_LBLUE, pageAlpha), width = mLine(m, 3.0), cap = DashLineCap.ROUND)
+        canvas.fillCircle(cx = fx, cy = py, radius = mPx(m, 4.0), color = withAlpha(pal.textPrimary, pageAlpha))
+    }
     val curMin = floorInt(cur / 60.0)
     val curSec = floorInt(cur - toDouble(curMin) * 60.0)
-    canvas.drawText( text = "${curMin}:${fmtInt2(curSec)}", x = bx, y = by + mHy(m, 24.0), size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.LEFT, monoDigits = true )
-    canvas.drawText( text = "3:34", x = bx + bw, y = by + mHy(m, 24.0), size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.RIGHT, monoDigits = true )
-    // Transport controls (vector): prev / play / next.
-    val ctlY = mHy(m, 372.0)
-    val playX = mWx(m, 620.0)
-    canvas.drawArc(cx = playX, cy = ctlY, radius = mPx(m, 27.0), startDeg = 0.0, endDeg = 360.0, color = withAlpha(pal.textPrimary, pageAlpha * 0.8), lineWidth = mLine(m, 2.0), cap = DashLineCap.BUTT)
-    val tri = DashPath()
-    tri.moveTo(playX - mPx(m, 8.0), ctlY - mPx(m, 11.0))
-    tri.lineTo(playX + mPx(m, 12.0), ctlY)
-    tri.lineTo(playX - mPx(m, 8.0), ctlY + mPx(m, 11.0))
-    tri.close()
-    canvas.fillPath(path = tri, color = withAlpha(pal.textPrimary, pageAlpha))
-    var side = 0
-    while (side < 2) {
-        val dirS = if (side == 0) -1.0 else 1.0
-        val ccx = playX + dirS * mWx(m, 84.0)
-        canvas.drawLine(x1 = ccx - dirS * mPx(m, 9.0), y1 = ctlY - mPx(m, 10.0), x2 = ccx + dirS * mPx(m, 7.0), y2 = ctlY, color = withAlpha(pal.textPrimary, pageAlpha * 0.85), width = mLine(m, 3.0), cap = DashLineCap.ROUND)
-        canvas.drawLine(x1 = ccx + dirS * mPx(m, 7.0), y1 = ctlY, x2 = ccx - dirS * mPx(m, 9.0), y2 = ctlY + mPx(m, 10.0), color = withAlpha(pal.textPrimary, pageAlpha * 0.85), width = mLine(m, 3.0), cap = DashLineCap.ROUND)
-        canvas.drawLine(x1 = ccx + dirS * mPx(m, 13.0), y1 = ctlY - mPx(m, 10.0), x2 = ccx + dirS * mPx(m, 13.0), y2 = ctlY + mPx(m, 10.0), color = withAlpha(pal.textPrimary, pageAlpha * 0.85), width = mLine(m, 3.0), cap = DashLineCap.ROUND)
-        side += 1
+    canvas.drawText( text = "${curMin}:${fmtInt2(curSec)}", x = px0, y = mHy(m, 158.0), size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.LEFT, monoDigits = true )
+    var totalText = "--:--"
+    if (dur > 0.0) {
+        val durMin = floorInt(dur / 60.0)
+        val durSec = floorInt(dur - toDouble(durMin) * 60.0)
+        totalText = "${durMin}:${fmtInt2(durSec)}"
     }
-    canvas.drawText( text = "驻车静止 6 秒自动进入本页 · 骑行即返回主页", x = sp.width * 0.5, y = mHy(m, 452.0), size = mSp(m, 13.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.CENTER )
+    canvas.drawText( text = totalText, x = px1, y = mHy(m, 158.0), size = mSp(m, 14.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.RIGHT, monoDigits = true )
+    // Play/pause state icon.
+    val iconBox = DashPath()
+    iconBox.addRoundedRect(DashRect(x = mWx(m, 486.0), y = mHy(m, 44.0), width = mWx(m, 26.0), height = mHy(m, 26.0)), mPx(m, 6.0))
+    canvas.strokePath(path = iconBox, color = withAlpha(DashColor(r = 70.0, g = 88.0, b = 110.0, a = 1.0), pageAlpha), lineWidth = mLine(m, 1.0), cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)
+    val icx = mWx(m, 499.0)
+    val icy = mHy(m, 57.0)
+    if (playing) {
+        canvas.drawLine(x1 = icx - mPx(m, 4.0), y1 = icy - mPx(m, 6.0), x2 = icx - mPx(m, 4.0), y2 = icy + mPx(m, 6.0), color = withAlpha(pal.textSecondary, pageAlpha), width = mLine(m, 3.5), cap = DashLineCap.ROUND)
+        canvas.drawLine(x1 = icx + mPx(m, 4.0), y1 = icy - mPx(m, 6.0), x2 = icx + mPx(m, 4.0), y2 = icy + mPx(m, 6.0), color = withAlpha(pal.textSecondary, pageAlpha), width = mLine(m, 3.5), cap = DashLineCap.ROUND)
+    } else {
+        val tri = DashPath()
+        tri.moveTo(icx - mPx(m, 4.0), icy - mPx(m, 6.0))
+        tri.lineTo(icx + mPx(m, 6.0), icy)
+        tri.lineTo(icx - mPx(m, 4.0), icy + mPx(m, 6.0))
+        tri.close()
+        canvas.fillPath(path = tri, color = withAlpha(pal.textSecondary, pageAlpha))
+    }
+
+    // P badge (lower left of the scooter, clear of its lines, the music
+    // block above and the native card zone at the top-right).
+    val pbx = mWx(m, 112.0)
+    val pby = mHy(m, 300.0)
+    canvas.fillCircle(cx = pbx, cy = pby, radius = mPx(m, 23.0), color = withAlpha(DashColor(r = 10.0, g = 16.0, b = 26.0, a = 1.0), pageAlpha))
+    canvas.drawArc(cx = pbx, cy = pby, radius = mPx(m, 23.0), startDeg = 0.0, endDeg = 360.0, color = withAlpha(DashColor(r = 86.0, g = 130.0, b = 180.0, a = 1.0), pageAlpha), lineWidth = mLine(m, 2.0), cap = DashLineCap.BUTT)
+    canvas.drawText( text = "P", x = pbx, y = pby - mPx(m, 2.0), size = mSp(m, 28.0), weight = DashFontWeight.BOLD, color = withAlpha(DashColor(r = 190.0, g = 215.0, b = 245.0, a = 1.0), pageAlpha), align = DashTextAlign.CENTER )
+    canvas.drawText( text = "驻车", x = pbx, y = pby + mPx(m, 33.0), size = mSp(m, 13.0), weight = DashFontWeight.MEDIUM, color = withAlpha(pal.textMuted, pageAlpha), align = DashTextAlign.CENTER )
 }
 
 // MARK: - Entry
@@ -637,8 +1074,34 @@ fun drawBmwCheckTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Rea
         st.pageChangeStamp = now
         st.parkedSince = -1.0
         st.modeCode = -1
+        st.bgLastStamp = -1.0
+        st.bgTintStamp = -1.0
     }
     val bootT = now - st.startStamp
+
+    // Speed-reactive backdrop state: exponential smoothing of the real speed
+    // fraction plus a flow phase advanced at a speed-proportional rate, so
+    // the background trails answer the throttle instead of looping blindly.
+    val bgTarget = dClamp(s.speedKmh / dMax(60.0, s.maxScaleKmh), 0.0, 1.0)
+    if (st.bgLastStamp < 0.0) {
+        st.bgSpeedFrac = bgTarget
+        st.bgLastStamp = now
+    } else {
+        val dt = dClamp(now - st.bgLastStamp, 0.0, 0.25)
+        st.bgLastStamp = now
+        val aBg = 1.0 - dExp(-dt / 0.35)
+        st.bgSpeedFrac += (bgTarget - st.bgSpeedFrac) * aBg
+        st.bgPhase = dRem(st.bgPhase + dt * (0.030 + 1.00 * st.bgSpeedFrac * st.bgSpeedFrac), 64.0)
+    }
+    // NaN insurance (round 7): a glitched telemetry sample (NaN speed)
+    // must never poison the backdrop state permanently — NaN fails both
+    // range comparisons, so reset to a sane parked state if it appears.
+    if (!(st.bgSpeedFrac >= 0.0) && !(st.bgSpeedFrac <= 1.0)) {
+        st.bgSpeedFrac = 0.0
+    }
+    if (!(st.bgPhase >= 0.0) && !(st.bgPhase <= 64.0)) {
+        st.bgPhase = 0.0
+    }
 
     // Mode machine with colour/pulse transition.
     val code = bmwModeCode(ctx = ctx)
@@ -655,7 +1118,7 @@ fun drawBmwCheckTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Rea
     val modePulse = smoothstep(dClamp((now - st.modeChangeStamp) / 0.6, 0.0, 1.0))
     val modeColor = mixColor(st.prevModeColor, bmwModeColor(st.modeCode), modePulse)
 
-    // Parked tracking for the music page trigger.
+    // Parked tracking for the P page trigger.
     if (s.speedKmh < 1.0) {
         if (st.parkedSince < 0.0) {
             st.parkedSince = now
@@ -666,7 +1129,7 @@ fun drawBmwCheckTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Rea
 
     // State-driven page machine (no key/gesture events exist in the theme API).
     var want = 0
-    if (bootT < 2.3) {
+    if (bootT < 2.2) {
         want = 0
     } else if (ctx.signals.isNavActive) {
         want = 0
@@ -696,7 +1159,7 @@ fun drawBmwCheckTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Rea
         if (st.prevPage == 1) {
             drawBmwPowerPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = 1.0 - pageP)
         } else if (st.prevPage == 2) {
-            drawBmwMusicPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = 1.0 - pageP)
+            drawBmwParkPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = 1.0 - pageP)
         } else {
             drawBmwMainPage(canvas = canvas, ctx = ctx, stage = stage, pal = pal, bootT = 99.0, modeCode = st.modeCode, modeColor = modeColor, modePulse = modePulse, pageAlpha = 1.0 - pageP)
         }
@@ -706,7 +1169,7 @@ fun drawBmwCheckTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Rea
         if (st.page == 1) {
             drawBmwPowerPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = pageP)
         } else if (st.page == 2) {
-            drawBmwMusicPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = pageP)
+            drawBmwParkPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = pageP)
         } else {
             drawBmwMainPage(canvas = canvas, ctx = ctx, stage = stage, pal = pal, bootT = bootT, modeCode = st.modeCode, modeColor = modeColor, modePulse = modePulse, pageAlpha = pageP)
         }
@@ -715,7 +1178,7 @@ fun drawBmwCheckTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Rea
         if (st.page == 1) {
             drawBmwPowerPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = 1.0)
         } else if (st.page == 2) {
-            drawBmwMusicPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = 1.0)
+            drawBmwParkPage(canvas = canvas, ctx = ctx, pal = pal, modeColor = modeColor, pageAlpha = 1.0)
         } else {
             drawBmwMainPage(canvas = canvas, ctx = ctx, stage = stage, pal = pal, bootT = bootT, modeCode = st.modeCode, modeColor = modeColor, modePulse = modePulse, pageAlpha = 1.0)
         }
